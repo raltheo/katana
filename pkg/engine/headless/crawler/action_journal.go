@@ -74,6 +74,8 @@ type actionJournalEvent struct {
 	Popups               []actionPopupSnapshot `json:"popups,omitempty"`
 	SeedURL              string                `json:"seed_url,omitempty"`
 	CoverageKey          string                `json:"coverage_key,omitempty"`
+	NavigationKey        string                `json:"navigation_key,omitempty"`
+	NavigationURL        string                `json:"navigation_url,omitempty"`
 	OutcomeFingerprint   string                `json:"outcome_fingerprint,omitempty"`
 	QueuedActions        int                   `json:"queued_actions,omitempty"`
 	InventoryTruncated   bool                  `json:"inventory_truncated,omitempty"`
@@ -245,6 +247,7 @@ func (c *Crawler) recordActionEvent(
 		event.OriginID = action.OriginID
 		event.Input = action.Input
 		event.Element = summarizeActionElement(action.Element)
+		event.NavigationKey, event.NavigationURL = c.linkNavigationKey(action)
 	}
 	if outcome != nil {
 		event.BeforeURL = outcome.BeforeURL

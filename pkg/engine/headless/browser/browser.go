@@ -64,6 +64,10 @@ type LauncherOptions struct {
 	ChromeUser          *user.User        // optional chrome user to use
 	UserArguments       map[string]string // user-supplied Chrome flags via -headless-options
 
+	// BlockURLPatterns are Chrome Fetch wildcard patterns. Matching requests
+	// are failed at the request stage, so they never reach the network.
+	BlockURLPatterns []string
+
 	ScopeValidator  ScopeValidator
 	RequestCallback func(*output.Result)
 }
@@ -1040,14 +1044,39 @@ func backoffCountSleeper(initInterval, maxInterval time.Duration, maxAttempts in
 	return rodutils.EachSleepers(backoff, count)
 }
 
+// blockedRequestPatterns returns the request-stage Fetch patterns of the
+// configured block list. Without a block list nothing pauses at the request
+// stage and request handling is exactly the historical one.
+func (l *Launcher) blockedRequestPatterns() []*proto.FetchRequestPattern {
+	patterns := make([]*proto.FetchRequestPattern, 0, len(l.opts.BlockURLPatterns))
+	seen := make(map[string]struct{}, len(l.opts.BlockURLPatterns))
+	for _, pattern := range l.opts.BlockURLPatterns {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" || pattern == "*" {
+			// "*" would block the crawled pages themselves.
+			continue
+		}
+		if _, duplicate := seen[pattern]; duplicate {
+			continue
+		}
+		seen[pattern] = struct{}{}
+		patterns = append(patterns, &proto.FetchRequestPattern{
+			URLPattern:   pattern,
+			RequestStage: proto.FetchRequestStageRequest,
+		})
+	}
+	return patterns
+}
+
 func (b *BrowserPage) handlePageDialogBoxes() error {
+	blockedPatterns := b.launcher.blockedRequestPatterns()
 	err := proto.FetchEnable{
-		Patterns: []*proto.FetchRequestPattern{
+		Patterns: append([]*proto.FetchRequestPattern{
 			{
 				URLPattern:   "*",
 				RequestStage: proto.FetchRequestStageResponse,
 			},
-		},
+		}, blockedPatterns...),
 	}.Call(b.Page)
 	if err != nil {
 		return errors.Wrap(err, "could not enable fetch domain")
@@ -1062,6 +1091,22 @@ func (b *BrowserPage) handlePageDialogBoxes() error {
 		},
 
 		func(e *proto.FetchRequestPaused) {
+			// CDP: a paused request is at the request stage when it has
+			// neither a response status nor a response error. Only the
+			// block-list patterns use that stage.
+			if e.ResponseStatusCode == nil && e.ResponseErrorReason == "" {
+				if len(blockedPatterns) > 0 {
+					_ = proto.FetchFailRequest{
+						RequestID:   e.RequestID,
+						ErrorReason: proto.NetworkErrorReasonBlockedByClient,
+					}.Call(b.Page)
+					return
+				}
+				if err := fetchContinueRequest(b.Page, e); err != nil {
+					slog.Warn("fetchContinueRequest failed", "error", err)
+				}
+				return
+			}
 			if b.launcher.opts.CookieConsentBypass {
 				// Check if request should be blocked by cookie consent rules
 				var originStr string

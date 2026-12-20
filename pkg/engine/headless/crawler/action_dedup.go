@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -17,6 +18,124 @@ var actionCoverageKeyPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type actionDedupRecord struct {
 	CoverageKey string `json:"coverage_key"`
+}
+
+// loadKeyFile loads SHA-256 keys from a JSONL file whose records carry the
+// key in field. Raw SHA-256 lines are accepted too. Any malformed line fails
+// the whole file: a partially trusted dedup list is worse than none.
+func loadKeyFile(path string, field string) (map[string]struct{}, error) {
+	keys := make(map[string]struct{})
+	if strings.TrimSpace(path) == "" {
+		return keys, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	lineNumber := 0
+	for scanner.Scan() {
+		lineNumber++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		key := line
+		if strings.HasPrefix(line, "{") {
+			var record map[string]any
+			if err := json.Unmarshal([]byte(line), &record); err != nil {
+				return nil, fmt.Errorf("line %d: invalid JSON: %w", lineNumber, err)
+			}
+			value, _ := record[field].(string)
+			key = strings.TrimSpace(value)
+		}
+		key = strings.ToLower(key)
+		if !actionCoverageKeyPattern.MatchString(key) {
+			return nil, fmt.Errorf("line %d: invalid %s", lineNumber, field)
+		}
+		keys[key] = struct{}{}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+// linkNavigationKey identifies a plain link independently of the page that
+// shows it, so a header/footer link confirmed on several seeds is not clicked
+// again on every page. It returns the key and the resolved destination.
+//
+// Only an exact <a href> to another http(s) document qualifies. Buttons,
+// forms, script links, downloads, same-document fragments and anything whose
+// identity is incomplete return "": their effect can depend on page context
+// (for example "add to cart" posting a page-specific product id).
+// The key never skips anything by itself; it only becomes effective when the
+// caller lists it as confirmed in LinkDedupFile.
+func (c *Crawler) linkNavigationKey(action *types.Action) (string, string) {
+	if action == nil || action.Type != types.ActionTypeLeftClick || action.Element == nil ||
+		action.OriginID == "" || c.crawlGraph == nil {
+		return "", ""
+	}
+	element := action.Element
+	if !strings.EqualFold(strings.TrimSpace(element.TagName), "a") {
+		return "", ""
+	}
+	if _, download := element.Attributes["download"]; download {
+		return "", ""
+	}
+	if strings.TrimSpace(element.Attributes["onclick"]) != "" {
+		// An inline handler may do more than follow the href.
+		return "", ""
+	}
+	rawHref := strings.TrimSpace(element.Attributes["href"])
+	if rawHref == "" {
+		return "", ""
+	}
+	controlKey := semanticActionStateKey(action)
+	if controlKey == "" {
+		return "", ""
+	}
+	origin, err := c.crawlGraph.GetPageState(action.OriginID)
+	if err != nil || origin == nil || origin.URL == "" {
+		return "", ""
+	}
+	base, err := url.Parse(origin.URL)
+	if err != nil || base.Host == "" {
+		return "", ""
+	}
+	if element.DocumentURL != "" {
+		// Links inside iframes resolve against their own document.
+		if documentBase, documentErr := url.Parse(element.DocumentURL); documentErr == nil && documentBase.Host != "" {
+			base = documentBase
+		}
+	}
+	reference, err := url.Parse(rawHref)
+	if err != nil {
+		return "", ""
+	}
+	destination := base.ResolveReference(reference)
+	scheme := strings.ToLower(destination.Scheme)
+	if (scheme != "http" && scheme != "https") || destination.Host == "" {
+		return "", ""
+	}
+	sameDocument := *destination
+	sameDocument.Fragment = ""
+	current := *base
+	current.Fragment = ""
+	if sameDocument.String() == current.String() {
+		// Fragment links and hash routes stay ordinary in-page actions.
+		return "", ""
+	}
+	resolved := destination.String()
+	return sha256Hash(strings.Join([]string{
+		"version:link-navigation-1",
+		"origin:" + strings.ToLower(base.Scheme) + "://" + strings.ToLower(base.Host),
+		"control:" + controlKey,
+		"href:" + resolved,
+	}, "\n")), resolved
 }
 
 // loadActionDedupKeys accepts JSONL records so the producer can retain audit

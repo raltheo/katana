@@ -42,6 +42,7 @@ type Crawler struct {
 	diagnostics            diagnostics.Writer
 	actionJournal          *actionJournal
 	actionDedupKeys        map[string]struct{}
+	linkDedupKeys          map[string]struct{}
 	seedURL                string
 	actionsTried           int
 	actionRetries          map[string]int
@@ -78,6 +79,8 @@ type Options struct {
 	CaptureNewTabs          bool
 	ActionLogFile           string
 	ActionDedupFile         string
+	LinkDedupFile           string
+	BlockURLPatterns        []string
 	Trace                   bool
 	CookieConsentBypass     bool
 	AutomaticFormFill       bool
@@ -147,6 +150,7 @@ func New(opts Options) (*Crawler, error) {
 		ChromeUser:          opts.ChromeUser,
 		Trace:               opts.Trace,
 		CookieConsentBypass: opts.CookieConsentBypass,
+		BlockURLPatterns:    opts.BlockURLPatterns,
 		AutomaticScroll:     opts.AutomaticScroll,
 		ScrollStep:          opts.ScrollStep,
 		ScrollDelay:         opts.ScrollDelay,
@@ -200,6 +204,17 @@ func New(opts Options) (*Crawler, error) {
 		}
 		return nil, errors.Wrap(err, "could not load action deduplication file")
 	}
+	linkDedupKeys, err := loadKeyFile(opts.LinkDedupFile, "navigation_key")
+	if err != nil {
+		launcher.Close()
+		if actionJournal != nil {
+			_ = actionJournal.Close()
+		}
+		if diagnosticsWriter != nil {
+			_ = diagnosticsWriter.Close()
+		}
+		return nil, errors.Wrap(err, "could not load link deduplication file")
+	}
 
 	crawler := &Crawler{
 		launcher:               launcher,
@@ -209,6 +224,7 @@ func New(opts Options) (*Crawler, error) {
 		diagnostics:            diagnosticsWriter,
 		actionJournal:          actionJournal,
 		actionDedupKeys:        actionDedupKeys,
+		linkDedupKeys:          linkDedupKeys,
 		actionRetries:          make(map[string]int),
 		actionPreflightRetries: make(map[string]actionPreflightRetry),
 		simhashOracle:          simhash.NewOracle(),
@@ -358,6 +374,21 @@ func (c *Crawler) Crawl(URL string) error {
 						nil,
 					)
 					continue
+				}
+			}
+			if !isInitialLoad && len(c.linkDedupKeys) > 0 {
+				if navigationKey, _ := c.linkNavigationKey(action); navigationKey != "" {
+					if _, confirmed := c.linkDedupKeys[navigationKey]; confirmed {
+						c.recordActionEvent(
+							"attempt",
+							"deduplicated",
+							"confirmed link navigation to an already crawled page",
+							action,
+							&actionOutcome{CoverageKey: coverageKey},
+							nil,
+						)
+						continue
+					}
 				}
 			}
 			if !isInitialLoad && !isRetry && c.options.MaxActionsPerCrawl > 0 && c.actionsTried >= c.options.MaxActionsPerCrawl {

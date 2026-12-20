@@ -128,6 +128,8 @@ func (h *Headless) Crawl(URL string) error {
 		CaptureNewTabs:          h.options.Options.CaptureNewTabs,
 		ActionLogFile:           h.options.Options.ActionLogFile,
 		ActionDedupFile:         h.options.Options.ActionDedupFile,
+		LinkDedupFile:           h.options.Options.LinkDedupFile,
+		BlockURLPatterns:        []string(h.options.Options.BlockURLPatterns),
 		NoSandbox:               h.options.Options.HeadlessNoSandbox,
 		NoIncognito:             h.options.Options.HeadlessNoIncognito,
 		UserDataDir:             h.options.Options.ChromeDataDir,

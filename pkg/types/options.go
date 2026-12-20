@@ -96,6 +96,15 @@ type Options struct {
 	// ActionDedupFile is an optional JSONL file containing previously confirmed
 	// semantic action coverage keys. Matching interactive actions are skipped.
 	ActionDedupFile string
+	// LinkDedupFile is an optional JSONL file of confirmed link navigation
+	// keys. A matching plain <a href> click is skipped: the caller certifies
+	// that the link always led to its href and that the destination page was
+	// itself crawled as a seed.
+	LinkDedupFile string
+	// BlockURLPatterns lists Chrome Fetch wildcard patterns ("*" and "?")
+	// whose browser requests are failed before they leave the browser.
+	// Empty by default: nothing is blocked.
+	BlockURLPatterns goflags.StringSlice
 	// Delay is the delay between each crawl requests in seconds
 	Delay int
 	// RateLimit is the maximum number of requests to send per second

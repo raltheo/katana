@@ -194,6 +194,8 @@ func readFlags() (*goflags.FlagSet, error) {
 		flagSet.BoolVarP(&options.CaptureNewTabs, "capture-new-tabs", "cnt", false, "capture and schedule pages opened by headless actions"),
 		flagSet.StringVar(&options.ActionLogFile, "action-log", "", "write headless action outcomes as JSONL"),
 		flagSet.StringVar(&options.ActionDedupFile, "action-dedup-file", "", "skip semantic actions listed as confirmed JSONL coverage keys"),
+		flagSet.StringVar(&options.LinkDedupFile, "link-dedup-file", "", "skip plain link clicks listed as confirmed JSONL navigation keys"),
+		flagSet.StringSliceVar(&options.BlockURLPatterns, "block-url", nil, "block headless browser requests matching a Chrome wildcard URL pattern (e.g. *://*.doubleclick.net/*)", goflags.FileCommaSeparatedStringSliceOptions),
 		flagSet.BoolVarP(&options.EnableDiagnostics, "enable-diagnostics", "ed", false, "enable diagnostics"),
 		flagSet.StringVarP(&options.PageLoadStrategy, "page-load-strategy", "pls", "heuristic", "page load strategy (heuristic, adaptive, load, domcontentloaded, networkidle, none)"),
 		flagSet.IntVarP(&options.DOMWaitTime, "dom-wait-time", "dwt", 5, "fixed domcontentloaded delay or adaptive maximum wait in seconds"),

@@ -1,10 +1,56 @@
 // This file contains utility JS functions that are utilised by
 // the main crawling JS code to perform actions.
 (function initUtilityFunctions() {
+    // A <form> exposes each named control as a property that shadows the
+    // form's own DOM properties ([LegacyOverrideBuiltIns]): with
+    // <input name="type"> form.type is that input, with <input name="id">
+    // form.id is an element, and so on. Serializing such a form handed DOM
+    // nodes to Go fields that expect strings or booleans and the inventory of
+    // the whole page failed. Forms are therefore read from the prototype
+    // chain, where named controls cannot reach; every other node is read
+    // exactly as before. The natives are captured before any page script.
+    const nativeToString = Object.prototype.toString;
+    const nativeGetPrototypeOf = Object.getPrototypeOf;
+    const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+
+    const isFormNode = function (node) {
+      return node != null && nativeToString.call(node) === '[object HTMLFormElement]';
+    };
+
+    // domProp reads node[name] as the DOM defines it.
+    const domProp = function (node, name) {
+      if (!isFormNode(node)) return node[name];
+      for (let proto = nativeGetPrototypeOf(node); proto; proto = nativeGetPrototypeOf(proto)) {
+        const desc = nativeGetOwnPropertyDescriptor(proto, name);
+        if (!desc) continue;
+        if (typeof desc.get === 'function') return desc.get.call(node);
+        return desc.value;
+      }
+      return undefined;
+    };
+
+    // domCall calls the DOM method node[name](...args).
+    const domCall = function (node, name, ...args) {
+      return domProp(node, name).apply(node, args);
+    };
+
+    // Custom elements may expose any value under these names. Go reads
+    // strings and booleans: keep those as they are and coerce the rest
+    // (hidden="until-found" reads as the string "until-found").
+    const asOptionalString = function (value) {
+      if (typeof value === 'string') return value;
+      if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+      return undefined;
+    };
+    const asOptionalBool = function (value) {
+      if (value === undefined || value === null || typeof value === 'boolean') return value;
+      return Boolean(value);
+    };
+
     // getElementAttributes returns the attributes of an element
     window.getElementAttributes = function (element) {
       const attrs = {};
-      for (let attr of element.attributes) {
+      for (let attr of domProp(element, 'attributes')) {
         attrs[attr.name] = attr.value;
       }
       return attrs;
@@ -15,50 +61,54 @@
       let visible = false;
       let pointerEventsNone = false;
       let cursor = '';
+      const hidden = domProp(el, 'hidden');
       try {
-        const style = el.ownerDocument.defaultView.getComputedStyle(el);
+        const style = domProp(el, 'ownerDocument').defaultView.getComputedStyle(el);
         pointerEventsNone = style.pointerEvents === 'none';
         cursor = String(style.cursor || '');
-        const rects = el.getClientRects();
-        visible = !el.hidden &&
+        const rects = domCall(el, 'getClientRects');
+        visible = !hidden &&
           style.display !== 'none' &&
           style.visibility !== 'hidden' &&
           style.visibility !== 'collapse' &&
           Number(style.opacity || 1) > 0 &&
           rects.length > 0 &&
           Array.from(rects).some((rect) => rect.width > 0 && rect.height > 0);
-        if (visible && typeof el.checkVisibility === 'function') {
-          visible = el.checkVisibility({
+        if (visible && typeof domProp(el, 'checkVisibility') === 'function') {
+          visible = domCall(el, 'checkVisibility', {
             checkOpacity: true,
             checkVisibilityCSS: true,
           });
         }
       } catch (_) {}
+      const classList = domProp(el, 'classList');
+      const className = domProp(el, 'className');
+      const value = domProp(el, 'value');
       const disabled = Boolean(
-        el.disabled ||
-        el.hasAttribute('disabled') ||
-        ['true', '1'].includes(String(el.getAttribute('aria-disabled') || '').toLowerCase()) ||
-        el.classList.contains('cursor-not-allowed')
+        domProp(el, 'disabled') ||
+        domCall(el, 'hasAttribute', 'disabled') ||
+        ['true', '1'].includes(String(domCall(el, 'getAttribute', 'aria-disabled') || '').toLowerCase()) ||
+        classList.contains('cursor-not-allowed')
       );
       return {
-        tagName: el.tagName,
-        id: el.id,
-        classes: typeof el.className === 'string' ? el.className : Array.from(el.classList).join(' '),
+        tagName: asOptionalString(domProp(el, 'tagName')),
+        id: asOptionalString(domProp(el, 'id')),
+        classes: typeof className === 'string' ? className : Array.from(classList).join(' '),
         attributes: window.getElementAttributes(el),
-        hidden: el.hidden,
+        hidden: asOptionalBool(hidden),
         visible: visible,
         cursor: cursor,
-        pointerEventsNone: pointerEventsNone || el.classList.contains('pointer-events-none'),
+        pointerEventsNone: pointerEventsNone || classList.contains('pointer-events-none'),
         disabled: disabled,
-        outerHTML: el.outerHTML,
-        name: el.name,
-        type: el.type,
-        value: el.value != null ? String(el.value) : '',
-        textContent: el.textContent.trim(),
+        outerHTML: asOptionalString(domProp(el, 'outerHTML')),
+        name: asOptionalString(domProp(el, 'name')),
+        type: asOptionalString(domProp(el, 'type')),
+        value: value != null ? String(value) : '',
+        textContent: domProp(el, 'textContent').trim(),
         xpath: window.getXPath(el),
         cssSelector: window.getCssPath(el),
         deepLocator: window.getDeepLocator(el),
-        documentURL: String(el.ownerDocument?.location?.href || ''),
+        documentURL: String(domProp(el, 'ownerDocument')?.location?.href || ''),
       };
     };
 
@@ -66,9 +116,9 @@
     // and same-origin iframe documents. Each selector is relative to the root
     // selected by the preceding step.
     window.getDeepLocator = function (el) {
-      if (!el || el.nodeType !== Node.ELEMENT_NODE) return [];
+      if (!el || domProp(el, 'nodeType') !== Node.ELEMENT_NODE) return [];
       const locator = [{ type: 'element', selector: window.getCssPath(el) }];
-      let root = el.getRootNode();
+      let root = domCall(el, 'getRootNode');
       const seen = new Set();
       while (root && root !== document && !seen.has(root)) {
         seen.add(root);
@@ -145,13 +195,14 @@
       const results = [];
       const seen = new Set();
       window.forEachDeepRoot((root) => {
-        try {
-          for (const el of root.querySelectorAll(selector)) {
-            if (seen.has(el)) continue;
-            seen.add(el);
-            results.push(window._elementDataFromElement(el));
-          }
-        } catch (_) {}
+        let elements = [];
+        try { elements = root.querySelectorAll(selector); } catch (_) {}
+        for (const el of elements) {
+          if (seen.has(el)) continue;
+          seen.add(el);
+          // One element that cannot be described must not hide the others.
+          try { results.push(window._elementDataFromElement(el)); } catch (_) {}
+        }
       });
       return results;
     };
@@ -174,13 +225,16 @@
       const elementsWithListeners = [];
       window.forEachDeepRoot((root) => {
         for (const el of root.querySelectorAll('*')) {
-          const listeners = getEventListeners(el);
-          if (listeners && listeners.length) {
-            elementsWithListeners.push({
-              element: window._elementDataFromElement(el),
-              listeners: listeners,
-            });
-          }
+          // One element that cannot be described must not hide the others.
+          try {
+            const listeners = getEventListeners(el);
+            if (listeners && listeners.length) {
+              elementsWithListeners.push({
+                element: window._elementDataFromElement(el),
+                listeners: listeners,
+              });
+            }
+          } catch (_) {}
         }
       });
       return elementsWithListeners;
@@ -220,7 +274,11 @@
       const listeners = [];
       for (let event in element) {
         if (event.startsWith("on")) {
-          const listener = element[event];
+          let listener = element[event];
+          // A form control named like the handler (name="onsubmit") shadows it.
+          if (typeof listener !== "function" && isFormNode(element)) {
+            listener = domProp(element, event);
+          }
           if (typeof listener === "function") {
             listeners.push({
               type: event,
@@ -239,21 +297,38 @@
       window.forEachDeepRoot((root) => {
         try { allForms.push(...root.querySelectorAll('form, div.form')); } catch (_) {}
       });
-      return allForms.map((form) => ({
-        tagName: form.tagName,
-        id: form.id,
-        classes: typeof form.className === 'string' ? form.className : Array.from(form.classList).join(' '),
-        attributes: window.getElementAttributes(form),
-        outerHTML: form.outerHTML,
-        action: form.action ? String(form.action) : '',
-        method: form.method,
-        xpath: window.getXPath(form),
-        cssSelector: window.getCssPath(form),
-        deepLocator: window.getDeepLocator(form),
-        elements: form.elements ? 
-          Array.from(form.elements).map((el) => _elementDataFromElement(el)) :
-          Array.from(form.querySelectorAll('input, select, textarea, button')).map((el) => _elementDataFromElement(el))
-      }));
+      const describeAll = (elements) => {
+        const described = [];
+        for (const el of elements) {
+          try { described.push(_elementDataFromElement(el)); } catch (_) {}
+        }
+        return described;
+      };
+      const results = [];
+      for (const form of allForms) {
+        // One form that cannot be described must not hide the others.
+        try {
+          const className = domProp(form, 'className');
+          const action = domProp(form, 'action');
+          const elements = domProp(form, 'elements');
+          results.push({
+            tagName: asOptionalString(domProp(form, 'tagName')),
+            id: asOptionalString(domProp(form, 'id')),
+            classes: typeof className === 'string' ? className : Array.from(domProp(form, 'classList')).join(' '),
+            attributes: window.getElementAttributes(form),
+            outerHTML: asOptionalString(domProp(form, 'outerHTML')),
+            action: action ? String(action) : '',
+            method: asOptionalString(domProp(form, 'method')),
+            xpath: window.getXPath(form),
+            cssSelector: window.getCssPath(form),
+            deepLocator: window.getDeepLocator(form),
+            elements: elements ?
+              describeAll(Array.from(elements)) :
+              describeAll(Array.from(domCall(form, 'querySelectorAll', 'input, select, textarea, button'))),
+          });
+        } catch (_) {}
+      }
+      return results;
     };
   
     // Copyright (C) Chrome Authors
@@ -262,7 +337,7 @@
   
     // Utility to get the CSS selector path for an element.
     window.getCssPath = function (node, optimized = false) {
-      if (node.nodeType !== Node.ELEMENT_NODE) return "";
+      if (domProp(node, 'nodeType') !== Node.ELEMENT_NODE) return "";
   
       const steps = [];
       let contextNode = node;
@@ -275,7 +350,7 @@
         if (!step) break; // Error - bail out early.
         steps.push(step.value);
         if (step.optimized) break;
-        contextNode = contextNode.parentNode;
+        contextNode = domProp(contextNode, 'parentNode');
       }
   
       steps.reverse();
@@ -284,7 +359,7 @@
   
     // Utility to get the XPath for an element.
     window.getXPath = function (node, optimized = false) {
-      if (node.nodeType === Node.DOCUMENT_NODE) return "/";
+      if (domProp(node, 'nodeType') === Node.DOCUMENT_NODE) return "/";
   
       const steps = [];
       let contextNode = node;
@@ -293,7 +368,7 @@
         if (!step) break; // Error - bail out early.
         steps.push(step.value);
         if (step.optimized) break;
-        contextNode = contextNode.parentNode;
+        contextNode = domProp(contextNode, 'parentNode');
       }
   
       steps.reverse();
@@ -302,30 +377,30 @@
   
     // Helper to create a step in the CSS path.
     window._cssPathStep = function (node, optimized, isTargetNode) {
-      if (node.nodeType !== Node.ELEMENT_NODE) return null;
+      if (domProp(node, 'nodeType') !== Node.ELEMENT_NODE) return null;
   
-      const id = node.getAttribute("id");
+      const id = domCall(node, 'getAttribute', "id");
       if (optimized) {
         if (id) return {
           value: `#${window.escapeIdentifierIfNeeded(id)}`,
           optimized: true,
         };
-        const nodeNameLower = node.nodeName.toLowerCase();
+        const nodeNameLower = domProp(node, 'nodeName').toLowerCase();
         if (
           nodeNameLower === "body" ||
           nodeNameLower === "head" ||
           nodeNameLower === "html"
         )
-          return { value: node.nodeName, optimized: true };
+          return { value: domProp(node, 'nodeName'), optimized: true };
       }
-      const nodeName = node.nodeName;
+      const nodeName = domProp(node, 'nodeName');
   
       if (id) return {
         value: `${nodeName}#${window.escapeIdentifierIfNeeded(id)}`,
         optimized: true,
       };
-      const parent = node.parentNode;
-      if (!parent || parent.nodeType === Node.DOCUMENT_NODE)
+      const parent = domProp(node, 'parentNode');
+      if (!parent || domProp(parent, 'nodeType') === Node.DOCUMENT_NODE)
         return { value: nodeName, optimized: true };
   
       const prefixedOwnClassNamesArray = window.prefixedElementClassNames(node);
@@ -333,21 +408,21 @@
       let needsNthChild = false;
       let ownIndex = -1;
       let elementIndex = -1;
-      const siblings = parent.children;
+      const siblings = domProp(parent, 'children');
       for (
         let i = 0;
         (ownIndex === -1 || !needsNthChild) && i < siblings.length;
         ++i
       ) {
         const sibling = siblings[i];
-        if (sibling.nodeType !== Node.ELEMENT_NODE) continue;
+        if (domProp(sibling, 'nodeType') !== Node.ELEMENT_NODE) continue;
         elementIndex += 1;
         if (sibling === node) {
           ownIndex = elementIndex;
           continue;
         }
         if (needsNthChild) continue;
-        if (sibling.nodeName.toLowerCase() !== nodeName.toLowerCase()) continue;
+        if (domProp(sibling, 'nodeName').toLowerCase() !== nodeName.toLowerCase()) continue;
   
         needsClassNames = true;
         const ownClassNames = new Set(prefixedOwnClassNamesArray);
@@ -371,11 +446,11 @@
       if (
         isTargetNode &&
         nodeName.toLowerCase() === "input" &&
-        node.getAttribute("type") &&
-        !node.getAttribute("id") &&
-        !node.getAttribute("class")
+        domCall(node, 'getAttribute', "type") &&
+        !domCall(node, 'getAttribute', "id") &&
+        !domCall(node, 'getAttribute', "class")
       )
-        result += '[type="' + node.getAttribute("type") + '"]';
+        result += '[type="' + domCall(node, 'getAttribute', "type") + '"]';
       if (needsNthChild) {
         result += `:nth-child(${ownIndex + 1})`;
       } else if (needsClassNames) {
@@ -388,7 +463,7 @@
   
     // Helper to get class names prefixed with '$' for mapping purposes.
     window.prefixedElementClassNames = function (node) {
-      const classAttribute = node.getAttribute("class");
+      const classAttribute = domCall(node, 'getAttribute', "class");
       if (!classAttribute) return [];
   
       return classAttribute
@@ -435,14 +510,15 @@
       const ownIndex = window._xPathIndex(node);
       if (ownIndex === -1) return null;
   
-      switch (node.nodeType) {
+      const nodeType = domProp(node, 'nodeType');
+      switch (nodeType) {
         case Node.ELEMENT_NODE:
-          if (optimized && node.getAttribute("id"))
+          if (optimized && domCall(node, 'getAttribute', "id"))
             return {
-              value: `//*[@id="${node.getAttribute("id")}"]`,
+              value: `//*[@id="${domCall(node, 'getAttribute', "id")}"]`,
               optimized: true,
             };
-          ownValue = node.localName;
+          ownValue = domProp(node, 'localName');
           break;
         case Node.ATTRIBUTE_NODE:
           ownValue = "@" + node.nodeName;
@@ -467,34 +543,37 @@
   
       if (ownIndex > 0) ownValue += `[${ownIndex}]`;
   
-      return { value: ownValue, optimized: node.nodeType === Node.DOCUMENT_NODE };
+      return { value: ownValue, optimized: nodeType === Node.DOCUMENT_NODE };
     };
   
     // Helper to get the XPath index for a node.
     window._xPathIndex = function (node) {
       function areNodesSimilar(left, right) {
         if (left === right) return true;
+        const leftNodeType = domProp(left, 'nodeType');
+        const rightNodeType = domProp(right, 'nodeType');
   
         if (
-          left.nodeType === Node.ELEMENT_NODE &&
-          right.nodeType === Node.ELEMENT_NODE
+          leftNodeType === Node.ELEMENT_NODE &&
+          rightNodeType === Node.ELEMENT_NODE
         )
-          return left.localName === right.localName;
+          return domProp(left, 'localName') === domProp(right, 'localName');
   
-        if (left.nodeType === right.nodeType) return true;
+        if (leftNodeType === rightNodeType) return true;
   
         const leftType =
-          left.nodeType === Node.CDATA_SECTION_NODE
+          leftNodeType === Node.CDATA_SECTION_NODE
             ? Node.TEXT_NODE
-            : left.nodeType;
+            : leftNodeType;
         const rightType =
-          right.nodeType === Node.CDATA_SECTION_NODE
+          rightNodeType === Node.CDATA_SECTION_NODE
             ? Node.TEXT_NODE
-            : right.nodeType;
+            : rightNodeType;
         return leftType === rightType;
       }
   
-      const siblings = node.parentNode ? node.parentNode.children : null;
+      const parentNode = domProp(node, 'parentNode');
+      const siblings = parentNode ? domProp(parentNode, 'children') : null;
       if (!siblings) return 0;
       let hasSameNamedElements = false;
       for (let i = 0; i < siblings.length; ++i) {

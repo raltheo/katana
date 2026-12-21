@@ -18,6 +18,7 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/devices"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
@@ -218,8 +219,25 @@ func (l *Launcher) launchBrowserWithDataDir(userDataDir string) (*rod.Browser, e
 	if browserErr := browser.Connect(); browserErr != nil {
 		return nil, browserErr
 	}
+	if l.opts.ChromeWSUrl != "" {
+		browser = browser.DefaultDevice(externalBrowserDevice())
+	}
 
 	return browser, nil
+}
+
+// externalBrowserDevice is the page emulation used inside a Chrome launched
+// elsewhere (-cwu), typically the one the user logged in with. rod's default
+// laptop also overrides the User-Agent (Mac, Chrome/114) and Accept-Language
+// ("en"): sites that bind a session to the User-Agent then see a different
+// client and replace the session, logging the user out at the first page
+// Katana loads. Keep the same emulated screen, so visibility, scrolling and
+// clicks behave as before, and leave the browser's own identity untouched.
+func externalBrowserDevice() devices.Device {
+	device := devices.LaptopWithMDPIScreen.Landscape()
+	device.UserAgent = ""
+	device.AcceptLanguage = ""
+	return device
 }
 
 // Close closes the launcher

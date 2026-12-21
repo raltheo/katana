@@ -1431,21 +1431,45 @@ func (c *Crawler) submitLoginForm(page *browser.BrowserPage) bool {
 }
 
 // Keep this list deliberately narrow. Word-like boundaries avoid blocking
-// unrelated labels such as "payload" or "payment settings".
-var deniedActionPattern = regexp.MustCompile(`(?i)(^|[^a-z0-9])(log[\s_-]*out|sign[\s_-]*out|delete|remove|pay)([^a-z0-9]|$)`)
+// unrelated labels such as "payload" or "payment settings". Any letter,
+// accented ones included, continues a word: "carte prépayée" is not "pay".
+var deniedActionPattern = regexp.MustCompile(`(?i)(^|[^\p{L}0-9])(log[\s_-]*out|sign[\s_-]*out|delete|remove|pay)([^\p{L}0-9]|$)`)
+
+// French counterpart, equally narrow: only words that name an account or
+// session action that cannot be undone. Stems cover conjugations
+// (supprimer, suppression, supprimez). "connexion", "inscription",
+// "abonnement", "activer", "paiement" and "effacer" stay clickable. An
+// encoded é (%c3%a9) is matched because hrefs and form actions are URLs.
+var deniedFrenchActionPattern = regexp.MustCompile(`(?i)(^|[^\p{L}0-9])(suppr\p{L}*|d(?:e|é|%c3%a9)conne(?:x|ct)\p{L}*|d(?:e|é|%c3%a9)s(?:inscri|abonn|activ)\p{L}*|r(?:e|é|%c3%a9)sili(?:er|ation|ez)|payer)([^\p{L}0-9]|$)`)
 var camelCaseBoundaryPattern = regexp.MustCompile(`([a-z0-9])([A-Z])`)
 
 func containsDeniedAction(value string) bool {
-	return deniedActionPattern.MatchString(
-		camelCaseBoundaryPattern.ReplaceAllString(value, `$1 $2`),
-	)
+	value = camelCaseBoundaryPattern.ReplaceAllString(value, `$1 $2`)
+	return deniedActionPattern.MatchString(value) || deniedFrenchActionPattern.MatchString(value)
+}
+
+// maxDeniedFrenchLabelWords bounds the visible text the French vocabulary
+// is applied to. A destructive control has a short label ("Supprimer mon
+// compte", "Je confirme la suppression définitive de mon compte"); a longer
+// text is a FAQ question, a product card or a container whose navigation
+// happens to mention "Se déconnecter", and denying it lost real coverage.
+// URLs and identifiers are always checked.
+const maxDeniedFrenchLabelWords = 8
+
+func containsDeniedLabel(text string) bool {
+	text = camelCaseBoundaryPattern.ReplaceAllString(text, `$1 $2`)
+	if deniedActionPattern.MatchString(text) {
+		return true
+	}
+	return len(strings.Fields(text)) <= maxDeniedFrenchLabelWords &&
+		deniedFrenchActionPattern.MatchString(text)
 }
 
 func isDeniedElement(element *types.HTMLElement) bool {
 	if element == nil {
 		return false
 	}
-	if containsDeniedAction(element.TextContent) ||
+	if containsDeniedLabel(element.TextContent) ||
 		containsDeniedAction(element.ID) ||
 		containsDeniedAction(element.Classes) {
 		return true

@@ -23,12 +23,92 @@ func TestDeniedActionUsesNarrowSafetyVocabulary(t *testing.T) {
 	} {
 		require.True(t, containsDeniedAction(value), "expected denied term in %q", value)
 	}
+	// English terms stay denied next to accents, digits-free punctuation and
+	// French words, but not inside an accented word.
+	for _, value := range []string{
+		"Pay é", "é pay", "Payé: delete", "Déconnexion / logout", "supprimé-delete",
+	} {
+		require.True(t, containsDeniedAction(value), "expected denied term in %q", value)
+	}
 	for _, value := range []string{
 		"disconnect", "exit", "terminate", "sign in", "payment",
 		"payload", "repayment", "display", "removeable",
 	} {
 		require.False(t, containsDeniedAction(value), "unexpected denied term in %q", value)
 	}
+}
+
+func TestDeniedActionCoversFrenchAccountActions(t *testing.T) {
+	for _, value := range []string{
+		"Supprimer mon compte", "SUPPRIMER", "Suppression du compte", "supprimez",
+		"btnSupprimer", "supprimé", "/espace-perso/suppression/n:18",
+		"?action=supprimer", "Se déconnecter", "Déconnexion", "DÉCONNEXION",
+		"/deconnexion", "/se-deconnecter", "/d%C3%A9connexion",
+		"Désinscription", "se désinscrire", "Se désabonner", "désabonnement",
+		"Désactiver mon compte", "désactivation", "Résilier", "résiliation",
+		"Résiliez votre abonnement", "Payer", "payer maintenant",
+	} {
+		require.True(t, containsDeniedAction(value), "expected denied term in %q", value)
+	}
+	for _, value := range []string{
+		"Connexion", "Se connecter", "Se reconnecter", "Reconnexion",
+		"Inscription", "S'inscrire", "S'abonner", "Abonnement", "Activer",
+		"Paiement", "Moyens de paiement", "Payant", "Paysage", "Supplément",
+		"Effacer", "Effacer les filtres", "Rechercher", "Mon espace perso",
+		"Modifier mon profil", "résilient", "résilience", "codeconnexion",
+		"Désolé", "Prépayer", "carte prépayée", "Recharger ma carte prépayée",
+		"Cartes prépayées", "prépayé", "/espace-perso/edit/n:18",
+		"/espace-perso/index/n:18",
+	} {
+		require.False(t, containsDeniedAction(value), "unexpected denied term in %q", value)
+	}
+	for _, label := range []string{
+		"Supprimer mon compte", "  Se\n\t déconnecter ", "Résilier mon abonnement",
+		"Je confirme la suppression définitive de mon compte",
+	} {
+		require.True(t, isDeniedElement(&types.HTMLElement{TagName: "BUTTON", TextContent: label}), label)
+	}
+	// Texts seen on mobile.free.fr and b2b.prepaye.free.fr: long texts that
+	// mention the vocabulary are not destructive controls.
+	for _, text := range []string{
+		"Comment profiter des 10€ remboursés sur les frais de résiliation de mon ancien opérateur mobile ?",
+		"Est-ce que je dois payer pour renvoyer mon ancien téléphone ?",
+		"PrixAppleApple Watch SE 3 Cellular 40 mm299€À payer aujourd’hui0€+ Mensualité sur 24 mois",
+		"DashboardPortefeuilleCommandesFacturesParamètresSe déconnecterMon portefeuille0€17Montant disponible0€Recharger",
+	} {
+		require.False(t, isDeniedElement(&types.HTMLElement{TagName: "DIV", TextContent: text}), text)
+	}
+	// The English vocabulary keeps its previous behaviour on long texts, and
+	// the French one still applies to URLs and identifiers of long controls.
+	require.True(t, isDeniedElement(&types.HTMLElement{TagName: "DIV", TextContent: "Use this button to delete the whole workspace and everything it contains forever"}))
+	require.True(t, isDeniedElement(&types.HTMLElement{
+		TagName:     "A",
+		TextContent: "Vous souhaitez partir ? Toutes les informations pour quitter votre forfait sont ici",
+		Attributes:  map[string]string{"href": "https://mobile.free.fr/account/resilier-mon-compte"},
+	}))
+	require.True(t, isDeniedElement(&types.HTMLElement{TagName: "DIV", ID: "btn-supprimer-compte", TextContent: "Une longue explication de ce qui arrivera à toutes vos données personnelles"}))
+	require.True(t, isDeniedAction(&types.Action{
+		Type: types.ActionTypeLeftClick,
+		Element: &types.HTMLElement{
+			TagName:     "A",
+			TextContent: "Mon compte",
+			Attributes:  map[string]string{"href": "/espace-perso/suppression/n:18"},
+		},
+	}), "a link is denied by its destination")
+	require.True(t, isDeniedAction(&types.Action{
+		Type: types.ActionTypeFillForm,
+		Form: &types.HTMLForm{
+			Action:   "https://archives.example/espace-perso/edit/n:18",
+			Elements: []*types.HTMLElement{{TagName: "BUTTON", TextContent: "Confirmer la suppression"}},
+		},
+	}), "a form whose submit button deletes the account is denied")
+	require.False(t, isDeniedAction(&types.Action{
+		Type: types.ActionTypeFillForm,
+		Form: &types.HTMLForm{
+			Action:   "https://archives.example/espace-perso/edit/n:18",
+			Elements: []*types.HTMLElement{{TagName: "BUTTON", TextContent: "Enregistrer"}},
+		},
+	}), "the profile form itself stays crawlable")
 }
 
 func TestElementIdentityFailsClosedOnLocatorDrift(t *testing.T) {

@@ -129,6 +129,7 @@ func (h *Headless) Crawl(URL string) error {
 		ActionLogFile:           h.options.Options.ActionLogFile,
 		ActionDedupFile:         h.options.Options.ActionDedupFile,
 		LinkDedupFile:           h.options.Options.LinkDedupFile,
+		SeedPagesFile:           h.options.Options.SeedPagesFile,
 		BlockURLPatterns:        []string(h.options.Options.BlockURLPatterns),
 		NoSandbox:               h.options.Options.HeadlessNoSandbox,
 		NoIncognito:             h.options.Options.HeadlessNoIncognito,

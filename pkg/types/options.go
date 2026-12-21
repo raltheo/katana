@@ -101,6 +101,10 @@ type Options struct {
 	// that the link always led to its href and that the destination page was
 	// itself crawled as a seed.
 	LinkDedupFile string
+	// SeedPagesFile optionally lists page URLs (one per line) that the caller
+	// crawls as seeds of their own. A page reached from a plain <a href> click
+	// that loaded a new document is then recorded but not explored again.
+	SeedPagesFile string
 	// BlockURLPatterns lists Chrome Fetch wildcard patterns ("*" and "?")
 	// whose browser requests are failed before they leave the browser.
 	// Empty by default: nothing is blocked.

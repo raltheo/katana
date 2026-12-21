@@ -31,6 +31,10 @@ type actionOutcome struct {
 	Popups               []actionPopupSnapshot
 	CoverageKey          string
 	OutcomeFingerprint   string
+	// SameDocument is set for plain link clicks only: false when the click
+	// loaded a new document, true when the page stayed the same document,
+	// nil when it could not be checked.
+	SameDocument *bool
 }
 
 type actionPopupSnapshot struct {
@@ -77,6 +81,7 @@ type actionJournalEvent struct {
 	NavigationKey        string                `json:"navigation_key,omitempty"`
 	NavigationURL        string                `json:"navigation_url,omitempty"`
 	OutcomeFingerprint   string                `json:"outcome_fingerprint,omitempty"`
+	SameDocument         *bool                 `json:"same_document,omitempty"`
 	QueuedActions        int                   `json:"queued_actions,omitempty"`
 	InventoryTruncated   bool                  `json:"inventory_truncated,omitempty"`
 	InventoryVersion     int                   `json:"inventory_version,omitempty"`
@@ -262,12 +267,40 @@ func (c *Crawler) recordActionEvent(
 		event.Popups = outcome.Popups
 		event.CoverageKey = outcome.CoverageKey
 		event.OutcomeFingerprint = outcome.OutcomeFingerprint
+		event.SameDocument = outcome.SameDocument
 	}
 	if actionErr != nil {
 		event.Error = actionErr.Error()
 	}
 	if err := c.actionJournal.write(event); err != nil {
 		c.logger.Warn("Failed to write action journal", "error", err)
+	}
+}
+
+// recordDelegatedState notes a state reached by a link click that is left
+// unexplored because its page is crawled as a separate seed. It carries no
+// inventory, so callers never count the state as fully covered.
+func (c *Crawler) recordDelegatedState(state *types.PageState, action *types.Action) {
+	if c.actionJournal == nil || state == nil {
+		return
+	}
+	event := actionJournalEvent{
+		Timestamp:    time.Now().UTC(),
+		Stage:        "state",
+		Result:       "delegated",
+		Reason:       "landing page is crawled as its own seed",
+		SeedURL:      c.seedURL,
+		AfterURL:     state.URL,
+		AfterStateID: state.UniqueID,
+	}
+	if action != nil {
+		event.ActionType = action.Type
+		event.ActionID = action.Hash()
+		event.Depth = action.Depth
+		event.OriginID = action.OriginID
+	}
+	if err := c.actionJournal.write(event); err != nil {
+		c.logger.Warn("Failed to write delegated state", "error", err)
 	}
 }
 

@@ -43,6 +43,8 @@ type Crawler struct {
 	actionJournal          *actionJournal
 	actionDedupKeys        map[string]struct{}
 	linkDedupKeys          map[string]struct{}
+	seedPages              map[string]struct{}
+	followedSeedLinks      map[string]struct{}
 	seedURL                string
 	actionsTried           int
 	actionRetries          map[string]int
@@ -80,6 +82,7 @@ type Options struct {
 	ActionLogFile           string
 	ActionDedupFile         string
 	LinkDedupFile           string
+	SeedPagesFile           string
 	BlockURLPatterns        []string
 	Trace                   bool
 	CookieConsentBypass     bool
@@ -215,6 +218,17 @@ func New(opts Options) (*Crawler, error) {
 		}
 		return nil, errors.Wrap(err, "could not load link deduplication file")
 	}
+	seedPages, err := loadSeedPages(opts.SeedPagesFile)
+	if err != nil {
+		launcher.Close()
+		if actionJournal != nil {
+			_ = actionJournal.Close()
+		}
+		if diagnosticsWriter != nil {
+			_ = diagnosticsWriter.Close()
+		}
+		return nil, errors.Wrap(err, "could not load seed pages file")
+	}
 
 	crawler := &Crawler{
 		launcher:               launcher,
@@ -225,6 +239,7 @@ func New(opts Options) (*Crawler, error) {
 		actionJournal:          actionJournal,
 		actionDedupKeys:        actionDedupKeys,
 		linkDedupKeys:          linkDedupKeys,
+		seedPages:              seedPages,
 		actionRetries:          make(map[string]int),
 		actionPreflightRetries: make(map[string]actionPreflightRetry),
 		simhashOracle:          simhash.NewOracle(),
@@ -256,6 +271,7 @@ func (c *Crawler) GetCrawlGraph() *graph.CrawlGraph {
 
 func (c *Crawler) Crawl(URL string) error {
 	c.seedURL = URL
+	c.followedSeedLinks = make(map[string]struct{})
 	defer func() {
 		if c.diagnostics == nil {
 			return
@@ -374,6 +390,21 @@ func (c *Crawler) Crawl(URL string) error {
 						nil,
 					)
 					continue
+				}
+			}
+			if !isInitialLoad && len(c.followedSeedLinks) > 0 {
+				if navigationKey, _ := c.linkNavigationKey(action); navigationKey != "" {
+					if _, followed := c.followedSeedLinks[navigationKey]; followed {
+						c.recordActionEvent(
+							"attempt",
+							"deduplicated",
+							followedSeedLinkReason,
+							action,
+							&actionOutcome{CoverageKey: coverageKey},
+							nil,
+						)
+						continue
+					}
 				}
 			}
 			if !isInitialLoad && len(c.linkDedupKeys) > 0 {
@@ -779,6 +810,14 @@ func (c *Crawler) crawlFn(
 	// FIXME: TODO: Restrict the navigation using scope manager and only
 	// proceed with actions if the scope is allowed
 
+	// A plain link click is tagged so the journal can tell a real page load
+	// from a same-document effect (dropdown, modal, router).
+	navigationKey, _ := c.linkNavigationKey(action)
+	documentMarked := false
+	if navigationKey != "" && action.Type == types.ActionTypeLeftClick {
+		documentMarked = markDocument(page, c.options.PageMaxTimeout)
+	}
+
 	// Check the action and do actions based on action type
 	if c.diagnostics != nil {
 		if err := c.diagnostics.LogAction(action); err != nil {
@@ -883,6 +922,9 @@ func (c *Crawler) crawlFn(
 	action.ResultID = pageState.UniqueID
 	outcome.AfterStateID = pageState.UniqueID
 	outcome.AfterURL = pageState.URL
+	if documentMarked {
+		outcome.SameDocument = sameDocumentAfterClick(page, c.options.PageMaxTimeout)
+	}
 	outcome.DOMChanged = outcome.BeforeStateID != "" && outcome.BeforeStateID != outcome.AfterStateID
 	if c.diagnostics != nil {
 		if err := c.diagnostics.LogPageState(pageState, diagnostics.PostActionPageState); err != nil {
@@ -907,7 +949,15 @@ func (c *Crawler) crawlFn(
 	}
 
 	if !repeatedState {
-		if err := c.enqueueNavigations(pageState, navigations); err != nil {
+		if c.delegatedToSeed(action, navigationKey, outcome.SameDocument, pageState.URL) {
+			// The landing page is crawled as its own seed, with its own action
+			// budget. Exploring it here would repeat that crawl, and so would
+			// clicking this same link again from another state of this crawl.
+			c.recordDelegatedState(pageState, action)
+			if c.followedSeedLinks != nil {
+				c.followedSeedLinks[navigationKey] = struct{}{}
+			}
+		} else if err := c.enqueueNavigations(pageState, navigations); err != nil {
 			return err
 		}
 	}

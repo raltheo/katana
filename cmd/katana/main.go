@@ -195,6 +195,7 @@ func readFlags() (*goflags.FlagSet, error) {
 		flagSet.StringVar(&options.ActionLogFile, "action-log", "", "write headless action outcomes as JSONL"),
 		flagSet.StringVar(&options.ActionDedupFile, "action-dedup-file", "", "skip semantic actions listed as confirmed JSONL coverage keys"),
 		flagSet.StringVar(&options.LinkDedupFile, "link-dedup-file", "", "skip plain link clicks listed as confirmed JSONL navigation keys"),
+		flagSet.StringVar(&options.SeedPagesFile, "seed-pages-file", "", "do not explore pages reached by a plain link click when listed (one URL per line) as separate seeds"),
 		flagSet.StringSliceVar(&options.BlockURLPatterns, "block-url", nil, "block headless browser requests matching a Chrome wildcard URL pattern (e.g. *://*.doubleclick.net/*)", goflags.FileCommaSeparatedStringSliceOptions),
 		flagSet.BoolVarP(&options.EnableDiagnostics, "enable-diagnostics", "ed", false, "enable diagnostics"),
 		flagSet.StringVarP(&options.PageLoadStrategy, "page-load-strategy", "pls", "heuristic", "page load strategy (heuristic, adaptive, load, domcontentloaded, networkidle, none)"),

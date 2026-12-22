@@ -151,17 +151,21 @@ type HTMLElement struct {
 	// PointerEventsNone is separate from Disabled because SPA menus commonly
 	// make a valid link temporarily non-interactable while its parent is
 	// collapsed. Such controls must be deferred, not discarded permanently.
-	PointerEventsNone bool                 `json:"pointerEventsNone,omitempty"`
-	Disabled          bool                 `json:"disabled,omitempty"`
-	OuterHTML         string               `json:"outerHTML,omitempty"`
-	Type              string               `json:"type,omitempty"`
-	Value             string               `json:"value,omitempty"`
-	CSSSelector       string               `json:"cssSelector,omitempty"`
-	XPath             string               `json:"xpath,omitempty"`
-	DeepLocator       []ElementLocatorStep `json:"deepLocator,omitempty"`
-	DocumentURL       string               `json:"documentURL,omitempty"`
-	TextContent       string               `json:"textContent,omitempty"`
-	MD5Hash           string               `json:"md5Hash,omitempty"`
+	PointerEventsNone bool `json:"pointerEventsNone,omitempty"`
+	// OffScreen is set when every box of the element lies left of or above the
+	// scrollable page (left:-9999px skip links and similar). No scroll position
+	// can bring it under the mouse. It does not take part in state identity.
+	OffScreen   bool                 `json:"offScreen,omitempty"`
+	Disabled    bool                 `json:"disabled,omitempty"`
+	OuterHTML   string               `json:"outerHTML,omitempty"`
+	Type        string               `json:"type,omitempty"`
+	Value       string               `json:"value,omitempty"`
+	CSSSelector string               `json:"cssSelector,omitempty"`
+	XPath       string               `json:"xpath,omitempty"`
+	DeepLocator []ElementLocatorStep `json:"deepLocator,omitempty"`
+	DocumentURL string               `json:"documentURL,omitempty"`
+	TextContent string               `json:"textContent,omitempty"`
+	MD5Hash     string               `json:"md5Hash,omitempty"`
 }
 
 // ElementLocatorStep identifies an element across open shadow roots and

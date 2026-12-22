@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httputil"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/cdp"
 	"github.com/go-rod/rod/lib/devices"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/launcher/flags"
@@ -40,6 +42,9 @@ type Launcher struct {
 	browserPool rod.Pool[BrowserPage]
 
 	opts LauncherOptions
+
+	abandonedLock sync.Mutex
+	abandoned     []proto.TargetTargetID
 }
 
 // LauncherOptions contains options for the launcher
@@ -128,7 +133,7 @@ func (l *Launcher) shouldPreserveUserDataDir(tempDir string) bool {
 	return tempDir != "" && tempDir == l.opts.UserDataDir
 }
 
-func (l *Launcher) launchBrowserWithDataDir(userDataDir string) (*rod.Browser, error) {
+func (l *Launcher) launchBrowserWithDataDir(userDataDir string) (*rod.Browser, *cdp.WebSocket, error) {
 	var launcherURL string
 
 	// If ChromeWSUrl is provided, connect to existing Chrome instead of launching new one
@@ -203,12 +208,16 @@ func (l *Launcher) launchBrowserWithDataDir(userDataDir string) (*rod.Browser, e
 		var err error
 		launcherURL, err = chromeLauncher.Launch()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	browser := rod.New().
-		ControlURL(launcherURL)
+	// Same as rod's ControlURL, keeping hold of the connection for Abort.
+	connection := &cdp.WebSocket{}
+	if err := connection.Connect(context.Background(), launcherURL, nil); err != nil {
+		return nil, nil, err
+	}
+	browser := rod.New().Client(cdp.New().Start(connection))
 	if l.opts.Trace {
 		browser = browser.Trace(true)
 	}
@@ -217,13 +226,40 @@ func (l *Launcher) launchBrowserWithDataDir(userDataDir string) (*rod.Browser, e
 		browser = browser.SlowMotion(1 * time.Second)
 	}
 	if browserErr := browser.Connect(); browserErr != nil {
-		return nil, browserErr
+		_ = connection.Close()
+		return nil, nil, browserErr
 	}
 	if l.opts.ChromeWSUrl != "" {
 		browser = browser.DefaultDevice(externalBrowserDevice())
+		l.closeAbandonedTargets(browser)
 	}
 
-	return browser, nil
+	return browser, connection, nil
+}
+
+// Abort cuts the CDP connection of a page stuck in a call that ignores its
+// context. Every pending call fails at once, so the blocked action returns and
+// the page is discarded. Its tab is closed by the next connection.
+func (b *BrowserPage) Abort() {
+	if b.launcher != nil && b.TargetID != "" {
+		b.launcher.abandonedLock.Lock()
+		b.launcher.abandoned = append(b.launcher.abandoned, b.TargetID)
+		b.launcher.abandonedLock.Unlock()
+	}
+	b.cancel()
+	if b.connection != nil {
+		_ = b.connection.Close()
+	}
+}
+
+func (l *Launcher) closeAbandonedTargets(browser *rod.Browser) {
+	l.abandonedLock.Lock()
+	targets := l.abandoned
+	l.abandoned = nil
+	l.abandonedLock.Unlock()
+	for _, target := range targets {
+		_, _ = proto.TargetCloseTarget{TargetID: target}.Call(browser.Timeout(2 * time.Second))
+	}
 }
 
 // externalBrowserDevice is the page emulation used inside a Chrome launched
@@ -253,6 +289,7 @@ type BrowserPage struct {
 	*rod.Page
 	Browser     *rod.Browser
 	cancel      context.CancelFunc
+	connection  *cdp.WebSocket
 	userDataDir string
 
 	launcher *Launcher
@@ -586,6 +623,171 @@ func (b *BrowserPage) WaitForActionActivity(
 			return result, err
 		}
 	}
+}
+
+// WaitForQuietDocument reports whether the document finished loading and then
+// stayed quiet (no DOM change, no new resource) for quietPeriod, within
+// maxTimeout after the load event. It is the post-click quiet criterion applied
+// to a page load, for callers that can verify the resulting state themselves.
+func (b *BrowserPage) WaitForQuietDocument(quietPeriod time.Duration, maxTimeout time.Duration) bool {
+	if quietPeriod <= 0 {
+		quietPeriod = 750 * time.Millisecond
+	}
+	if err := b.Timeout(defaultWaitOptions.MaxTimeout).WaitLoad(); err != nil {
+		return false
+	}
+	const pollInterval = 100 * time.Millisecond
+	ctx := b.Page.GetContext()
+	started := time.Now()
+	deadline := started.Add(maxTimeout)
+	lastURL := ""
+	lastSignature := ""
+	lastResources := -1
+	lastProgress := started
+	quietMS := float64(quietPeriod.Milliseconds())
+	for time.Now().Before(deadline) {
+		metrics, err := b.adaptivePageMetrics()
+		now := time.Now()
+		if err != nil {
+			lastSignature = ""
+			lastProgress = now
+		} else {
+			if signature := metrics.signature(); signature != lastSignature ||
+				metrics.URL != lastURL || metrics.ResourceCount != lastResources {
+				lastSignature = signature
+				lastURL = metrics.URL
+				lastResources = metrics.ResourceCount
+				lastProgress = now
+			}
+			if metrics.ReadyState == "complete" && now.Sub(lastProgress) >= quietPeriod &&
+				metrics.MutationAgeMS >= quietMS && metrics.ResourceAgeMS >= quietMS {
+				return true
+			}
+		}
+		if err := sleepWithPageContext(ctx, pollInterval); err != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// ClickPoint presses and releases the left button at a viewport position.
+// Rod's page.Mouse keeps the context the tab was created with, so a mouse
+// event Chrome never acknowledges blocks it forever, whatever timeout the
+// caller set. Here every event honours the page's own context.
+func (b *BrowserPage) ClickPoint(point proto.Point) error {
+	_, err := b.clickAimed(point, nil)
+	return err
+}
+
+// EnsureForeground activates the tab when Chrome reports it hidden. A link that
+// opens a new tab leaves this one in the background, where Chrome no longer
+// renders frames nor acknowledges mouse events promptly: every later click
+// then takes seconds, or never completes.
+func (b *BrowserPage) EnsureForeground() {
+	page := b.Timeout(2 * time.Second)
+	state, err := page.Eval(`() => document.visibilityState`)
+	if err != nil || state == nil || state.Value.Str() != "hidden" {
+		return
+	}
+	_ = proto.PageBringToFront{}.Call(page)
+}
+
+// ClickElementAt clicks an element at a point computed earlier, after checking
+// with the mouse in place that the element is still there. Layout shifts and
+// hover effects otherwise send the click to its neighbour. It reports whether
+// the element had moved.
+func (b *BrowserPage) ClickElementAt(element *rod.Element, point proto.Point) (bool, error) {
+	return b.clickAimed(point, element)
+}
+
+func (b *BrowserPage) clickAimed(point proto.Point, element *rod.Element) (bool, error) {
+	if b.launcher != nil && (b.launcher.opts.SlowMotion || b.launcher.opts.Trace) {
+		// Debug modes draw and delay through Rod's own mouse.
+		if err := b.Mouse.MoveTo(point); err != nil {
+			return false, err
+		}
+		return false, b.Mouse.Click(proto.InputMouseButtonLeft, 1)
+	}
+	page := b.Page
+	if err := moveMouse(page, point); err != nil {
+		return false, err
+	}
+	moved := false
+	if element != nil {
+		element = element.Context(page.GetContext())
+		const maxAims = 10
+		for aim := 0; aim < maxAims; aim++ {
+			// Interactable gives the element's current point, and only when the
+			// element itself is what the mouse would hit there.
+			current, err := element.Interactable()
+			if err == nil && math.Abs(current.X-point.X) <= 1 && math.Abs(current.Y-point.Y) <= 1 {
+				break
+			}
+			if ctxErr := page.GetContext().Err(); ctxErr != nil {
+				return moved, ctxErr
+			}
+			if err == nil {
+				moved = true
+				point = *current
+				if err := moveMouse(page, point); err != nil {
+					return moved, err
+				}
+			}
+			if err := sleepWithPageContext(page.GetContext(), 50*time.Millisecond); err != nil {
+				return moved, err
+			}
+		}
+	}
+	return moved, pressMouse(page, point)
+}
+
+func moveMouse(page *rod.Page, point proto.Point) error {
+	noButtons := 0
+	return (proto.InputDispatchMouseEvent{
+		Type:    proto.InputDispatchMouseEventTypeMouseMoved,
+		X:       point.X,
+		Y:       point.Y,
+		Button:  proto.InputMouseButtonNone,
+		Buttons: &noButtons,
+	}).Call(page)
+}
+
+func pressMouse(page *rod.Page, point proto.Point) error {
+	noButtons, leftButton := 0, 1
+	if err := (proto.InputDispatchMouseEvent{
+		Type:       proto.InputDispatchMouseEventTypeMousePressed,
+		X:          point.X,
+		Y:          point.Y,
+		Button:     proto.InputMouseButtonLeft,
+		Buttons:    &leftButton,
+		ClickCount: 1,
+	}).Call(page); err != nil {
+		return err
+	}
+	return (proto.InputDispatchMouseEvent{
+		Type:       proto.InputDispatchMouseEventTypeMouseReleased,
+		X:          point.X,
+		Y:          point.Y,
+		Button:     proto.InputMouseButtonLeft,
+		Buttons:    &noButtons,
+		ClickCount: 1,
+	}).Call(page)
+}
+
+// ClickElement is rod's Element.Click (scroll, wait until interactable and
+// enabled, click) with mouse events bounded by the element's context.
+func (b *BrowserPage) ClickElement(element *rod.Element) error {
+	b.EnsureForeground()
+	point, err := element.WaitInteractable()
+	if err != nil {
+		return err
+	}
+	if err := element.WaitEnabled(); err != nil {
+		return err
+	}
+	_, err = b.ClickElementAt(element, *point)
+	return err
 }
 
 func (b *BrowserPage) automaticScroll(timeout time.Duration) error {
@@ -981,7 +1183,7 @@ func (l *Launcher) createBrowserPageFunc() (*BrowserPage, error) {
 		}
 	}
 
-	browser, err := l.launchBrowserWithDataDir(tempDir)
+	browser, connection, err := l.launchBrowserWithDataDir(tempDir)
 	if err != nil {
 		if shouldCleanupTempDir {
 			_ = os.RemoveAll(tempDir)
@@ -1021,6 +1223,7 @@ func (l *Launcher) createBrowserPageFunc() (*BrowserPage, error) {
 		Browser:     browser,
 		launcher:    l,
 		cancel:      cancel,
+		connection:  connection,
 		userDataDir: tempDir,
 	}
 	if err := browserPage.handlePageDialogBoxes(); err != nil {

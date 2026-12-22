@@ -102,6 +102,21 @@ func pageTargetIDs(page *browser.BrowserPage, timeout time.Duration) map[proto.T
 	return result
 }
 
+// openedPopup reports whether the action page opened a tab since before was
+// taken: a click that leaves its own page untouched did have an effect then.
+func openedPopup(page *browser.BrowserPage, before map[proto.TargetTargetID]struct{}) bool {
+	targets, err := proto.TargetGetTargets{}.Call(page.Browser.Timeout(3 * time.Second))
+	if err != nil {
+		return false
+	}
+	for _, target := range targets.TargetInfos {
+		if _, existed := before[target.TargetID]; !existed && target.OpenerID == page.TargetID {
+			return true
+		}
+	}
+	return false
+}
+
 type popupCandidate struct {
 	page *rod.Page
 	info *proto.TargetTargetInfo
@@ -199,6 +214,9 @@ func (c *Crawler) collectActionPopups(
 		c.recordActionEvent("popup", "captured", "action-owned target", popupAction, popupOutcome, nil)
 		c.schedulePopupAction(popupAction)
 		_ = candidate.page.Timeout(popupTimeout).Close()
+	}
+	if len(popupSnapshots) > 0 {
+		page.EnsureForeground()
 	}
 	return popupURLs, popupSnapshots
 }

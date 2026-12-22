@@ -5,7 +5,6 @@ import (
 	"log/slog"
 
 	"github.com/go-rod/rod"
-	"github.com/go-rod/rod/lib/proto"
 	"github.com/projectdiscovery/katana/pkg/engine/headless/browser"
 	"github.com/projectdiscovery/katana/pkg/engine/headless/types"
 	utilsformfill "github.com/projectdiscovery/katana/pkg/utils"
@@ -120,12 +119,12 @@ func (c *Crawler) processForm(page *browser.BrowserPage, form *types.HTMLForm) e
 
 	fillSuggestions := utilsformfill.FormFillSuggestions(formFields)
 
-	if err := c.applyFormSuggestions(fillSuggestions, elementMap); err != nil {
+	if err := c.applyFormSuggestions(page, fillSuggestions, elementMap); err != nil {
 		c.logger.Debug("Error applying form suggestions", slog.String("error", err.Error()))
 	}
 
 	if submitButton != nil {
-		if err := submitButton.Click(proto.InputMouseButtonLeft, 1); err != nil {
+		if err := page.ClickElement(submitButton); err != nil {
 			return err
 		}
 	}
@@ -169,7 +168,7 @@ func (c *Crawler) buildFormSelectWithOptions(page *browser.BrowserPage, field *t
 	return formSelect
 }
 
-func (c *Crawler) applyFormSuggestions(suggestions mapsutil.OrderedMap[string, string], elementMap map[string]*rod.Element) error {
+func (c *Crawler) applyFormSuggestions(page *browser.BrowserPage, suggestions mapsutil.OrderedMap[string, string], elementMap map[string]*rod.Element) error {
 	suggestions.Iterate(func(fieldName, value string) bool {
 		element, exists := elementMap[fieldName]
 		if !exists || value == "" {
@@ -192,7 +191,7 @@ func (c *Crawler) applyFormSuggestions(suggestions mapsutil.OrderedMap[string, s
 				switch *inputType {
 				case "checkbox", "radio":
 					if value == "on" || value == fieldName {
-						if err := element.Click(proto.InputMouseButtonLeft, 1); err != nil {
+						if err := page.ClickElement(element); err != nil {
 							c.logger.Debug("Failed to check input",
 								slog.String("field", fieldName),
 								slog.String("type", *inputType),

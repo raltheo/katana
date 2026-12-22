@@ -56,10 +56,42 @@
       return attrs;
     };
   
+    // isOffScreen reports that no scroll position can show the element: all of
+    // its boxes are left of or above the origin of the page. Anything that
+    // could still bring it into view (an inner scroller that is not at its
+    // start, right-to-left scrolling, a running animation) answers false.
+    const isOffScreen = function (el, rects) {
+      try {
+        const doc = domProp(el, 'ownerDocument');
+        const view = doc.defaultView;
+        const boxes = Array.from(rects).filter((rect) => rect.width > 0 && rect.height > 0);
+        if (boxes.length === 0) return false;
+        const outside = boxes.every((rect) =>
+          rect.right + Math.max(0, view.scrollX) <= 0 ||
+          rect.bottom + Math.max(0, view.scrollY) <= 0);
+        if (!outside) return false;
+        let node = el;
+        for (let guard = 0; node && guard < 1000; guard++) {
+          if (domProp(node, 'nodeType') === Node.ELEMENT_NODE) {
+            if (view.getComputedStyle(node).direction === 'rtl') return false;
+            if (node !== doc.scrollingElement &&
+              (domProp(node, 'scrollLeft') !== 0 || domProp(node, 'scrollTop') !== 0)) return false;
+            const animations = domCall(node, 'getAnimations');
+            if (animations.some((animation) => animation.playState !== 'finished')) return false;
+          }
+          node = domProp(node, 'assignedSlot') || domProp(node, 'parentNode') || node.host || null;
+        }
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+
     // _elementDataFromElement returns the data for an element
     window._elementDataFromElement = function (el) {
       let visible = false;
       let pointerEventsNone = false;
+      let offScreen = false;
       let cursor = '';
       const hidden = domProp(el, 'hidden');
       try {
@@ -80,6 +112,7 @@
             checkVisibilityCSS: true,
           });
         }
+        offScreen = Boolean(visible) && isOffScreen(el, rects);
       } catch (_) {}
       const classList = domProp(el, 'classList');
       const className = domProp(el, 'className');
@@ -99,6 +132,7 @@
         visible: visible,
         cursor: cursor,
         pointerEventsNone: pointerEventsNone || classList.contains('pointer-events-none'),
+        offScreen: offScreen,
         disabled: disabled,
         outerHTML: asOptionalString(domProp(el, 'outerHTML')),
         name: asOptionalString(domProp(el, 'name')),

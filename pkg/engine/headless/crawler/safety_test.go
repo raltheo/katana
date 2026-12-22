@@ -184,13 +184,13 @@ func TestEnqueueNavigationsDefersHiddenAndKeepsDistinctControls(t *testing.T) {
 		Element: &types.HTMLElement{TagName: "BUTTON", TextContent: "Delete project", Visible: true},
 	}
 
-	require.NoError(t, crawler.enqueueNavigations(state, []*types.Action{hidden, first, second, denied}))
+	mustEnqueue(t, crawler, state, []*types.Action{hidden, first, second, denied})
 	require.Equal(t, 2, crawler.crawlQueue.Size())
 
 	// A deferred control must not be poisoned in the global unique set. It can
 	// be queued later when a parent action makes it visible.
 	hidden.Element.Visible = true
-	require.NoError(t, crawler.enqueueNavigations(state, []*types.Action{hidden}))
+	mustEnqueue(t, crawler, state, []*types.Action{hidden})
 	require.Equal(t, 3, crawler.crawlQueue.Size())
 }
 
@@ -206,7 +206,7 @@ func TestEnqueueNavigationsHonorsPerStateLimit(t *testing.T) {
 		{Type: types.ActionTypeLeftClick, Element: &types.HTMLElement{TagName: "BUTTON", TextContent: "First", Visible: true}},
 		{Type: types.ActionTypeLeftClick, Element: &types.HTMLElement{TagName: "BUTTON", TextContent: "Second", Visible: true}},
 	}
-	require.NoError(t, crawler.enqueueNavigations(state, actions))
+	mustEnqueue(t, crawler, state, actions)
 	require.Equal(t, 1, crawler.crawlQueue.Size())
 }
 
@@ -230,7 +230,7 @@ func TestPerStateLimitWritesOneCompactTruncationEvent(t *testing.T) {
 			},
 		}
 	}
-	require.NoError(t, crawler.enqueueNavigations(state, actions))
+	mustEnqueue(t, crawler, state, actions)
 	require.NoError(t, journal.Close())
 
 	file, err := os.Open(filepath.Join(journal.baseDir, "actions.jsonl"))
@@ -279,7 +279,7 @@ func TestEnqueueNavigationsDefersPointerBlockedControlsAndLoadsSafeLinks(t *test
 		},
 	}
 
-	require.NoError(t, crawler.enqueueNavigations(state, []*types.Action{blockedButton, blockedLink}))
+	mustEnqueue(t, crawler, state, []*types.Action{blockedButton, blockedLink})
 	require.Equal(t, 1, crawler.crawlQueue.Size())
 	queued, err := crawler.crawlQueue.Get()
 	require.NoError(t, err)
@@ -340,4 +340,10 @@ func TestDeniedActionCoversURLsElementsAndForms(t *testing.T) {
 			Attributes:  map[string]string{"onclick": "panel.remove()"},
 		},
 	}))
+}
+
+func mustEnqueue(t *testing.T, crawler *Crawler, state *types.PageState, actions []*types.Action) {
+	t.Helper()
+	_, err := crawler.enqueueNavigations(state, actions)
+	require.NoError(t, err)
 }

@@ -304,18 +304,77 @@ func (c *Crawler) navigateBackToStateOrigin(action *types.Action, page *browser.
 	return newPageHash, nil
 }
 
+// maxQuickRestoreMisses stops trying the quick check on states that never
+// match before the full settle time (content that arrives late).
+const maxQuickRestoreMisses = 2
+
+// fastRestoreEnabled follows the signal-based waits: callers that did not opt
+// in keep the historical timing.
+func (c *Crawler) fastRestoreEnabled() bool {
+	return c.options.ActionSignalTimeout > 0
+}
+
+// quicklyRestored reports whether a freshly loaded page is already the
+// expected state, bit for bit (same URL, same normalized DOM, same visible
+// controls), once it is loaded and quiet. The remaining settle time could then
+// only move it away from that state. On false the caller waits as before.
+func (c *Crawler) quicklyRestored(page *browser.BrowserPage, expectedStateID string) bool {
+	if expectedStateID == "" || expectedStateID == emptyPageHash || !c.fastRestoreEnabled() ||
+		c.quickRestoreMisses == nil || c.quickRestoreMisses[expectedStateID] >= maxQuickRestoreMisses {
+		return false
+	}
+	if page.WaitForQuietDocument(c.options.ActionQuietPeriod, quickRestoreTimeout) {
+		if current, _, err := getPageHash(page, c.options.PageMaxTimeout); err == nil && current != "" &&
+			(current == expectedStateID || current == c.settledAs[expectedStateID]) {
+			c.quickRestores++
+			delete(c.quickRestoreMisses, expectedStateID)
+			return true
+		}
+	}
+	c.quickRestoreMisses[expectedStateID]++
+	return false
+}
+
+const quickRestoreTimeout = 3 * time.Second
+
+// maxSettledVariants bounds how many settled variants of one state are
+// learned: a page that differs on every load has none worth remembering.
+const maxSettledVariants = 3
+
+// rememberSettled learns what loading a state's URL really gives when it no
+// longer matches the recorded state (a dismissed cookie banner, a counter) and
+// the crawler accepted that page after the full settle time. Finding exactly
+// that page again needs no second full wait.
+func (c *Crawler) rememberSettled(stateID string, settled *types.PageState) {
+	if settled == nil || settled.UniqueID == "" || settled.UniqueID == stateID ||
+		c.settledAs == nil || c.settledAs[stateID] == settled.UniqueID ||
+		c.settledVariants[stateID] >= maxSettledVariants {
+		return
+	}
+	c.settledAs[stateID] = settled.UniqueID
+	c.settledVariants[stateID]++
+	delete(c.quickRestoreMisses, stateID)
+}
+
+// isNestedState reports a state opened by interacting with a page (menu,
+// dialog, tab) that loading its URL alone does not show.
+func (c *Crawler) isNestedState(state *types.PageState) bool {
+	if state == nil || state.Depth <= 1 {
+		return false
+	}
+	parent, err := c.crawlGraph.GetPageState(state.OriginID)
+	return err == nil && parent.URL == state.URL
+}
+
 func (c *Crawler) tryDirectURLNavigation(page *browser.BrowserPage, originPageState *types.PageState, action *types.Action) (string, error) {
 	if originPageState == nil || originPageState.URL == "" || originPageState.URL == "about:blank" {
 		return "", nil
 	}
-	if originPageState.Depth > 1 {
-		parentState, parentErr := c.crawlGraph.GetPageState(originPageState.OriginID)
-		if parentErr == nil && parentState.URL == originPageState.URL {
-			// A nested interaction state (for example an open menu) cannot be
-			// recreated by loading the route that merely contains it. Let the
-			// graph replay its recorded click path instead.
-			return "", nil
-		}
+	if c.isNestedState(originPageState) {
+		// A nested interaction state (for example an open menu) cannot be
+		// recreated by loading the route that merely contains it. Let the
+		// graph replay its recorded click path instead.
+		return "", nil
 	}
 	pTimeout := page.Timeout(c.options.PageMaxTimeout)
 	pageInfo, infoErr := pTimeout.Info()
@@ -328,6 +387,10 @@ func (c *Crawler) tryDirectURLNavigation(page *browser.BrowserPage, originPageSt
 		}
 	} else if err := pTimeout.Navigate(originPageState.URL); err != nil {
 		return "", err
+	}
+	if c.quicklyRestored(page, action.OriginID) &&
+		(action.Element == nil || actionTargetVisible(page, action)) {
+		return action.OriginID, nil
 	}
 	if err := page.WaitPageLoadHeurisitics(); err != nil {
 		return "", err
@@ -346,6 +409,7 @@ func (c *Crawler) tryDirectURLNavigation(page *browser.BrowserPage, originPageSt
 	// the route origin itself was restored, even when asynchronous widgets make
 	// its action signature differ. Let the normal action resolver reject a
 	// vanished target; that is a stale action, not an irrecoverable state.
+	c.rememberSettled(originPageState.UniqueID, pageState)
 	return originPageState.UniqueID, nil
 }
 
@@ -493,6 +557,11 @@ func (c *Crawler) tryBrowserHistoryNavigation(page *browser.BrowserPage, originP
 	if !canNavigateBack {
 		return "", nil
 	}
+	if c.fastRestoreEnabled() && c.isNestedState(originPageState) {
+		// Going back reloads the page without its opened menu or dialog. The
+		// recorded click path below is the way to that state.
+		return "", nil
+	}
 
 	c.logger.Debug("Navigating back using browser history", slog.Int("steps_back", stepsBack))
 
@@ -509,6 +578,10 @@ func (c *Crawler) tryBrowserHistoryNavigation(page *browser.BrowserPage, originP
 		return "", nil
 	}
 
+	if c.quicklyRestored(page, action.OriginID) &&
+		(action.Element == nil || actionTargetVisible(page, action)) {
+		return action.OriginID, nil
+	}
 	if err := page.WaitPageLoadHeurisitics(); err != nil {
 		c.logger.Debug("Failed to wait for page load after navigating back using browser history", slog.String("error", err.Error()))
 	}

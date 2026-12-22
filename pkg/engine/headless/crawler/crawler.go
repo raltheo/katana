@@ -32,19 +32,29 @@ import (
 )
 
 type Crawler struct {
-	logger                 *slog.Logger
-	launcher               *browser.Launcher
-	options                Options
-	crawlQueue             queue.Queue[*types.Action]
-	crawlGraph             *graph.CrawlGraph
-	simhashOracle          *simhash.Oracle
-	uniqueActions          map[string]struct{}
-	diagnostics            diagnostics.Writer
-	actionJournal          *actionJournal
-	actionDedupKeys        map[string]struct{}
-	linkDedupKeys          map[string]struct{}
-	seedPages              map[string]struct{}
-	followedSeedLinks      map[string]struct{}
+	logger            *slog.Logger
+	launcher          *browser.Launcher
+	options           Options
+	crawlQueue        queue.Queue[*types.Action]
+	crawlGraph        *graph.CrawlGraph
+	simhashOracle     *simhash.Oracle
+	uniqueActions     map[string]struct{}
+	diagnostics       diagnostics.Writer
+	actionJournal     *actionJournal
+	actionDedupKeys   map[string]struct{}
+	linkDedupKeys     map[string]struct{}
+	seedPages         map[string]struct{}
+	followedSeedLinks map[string]struct{}
+	followedSeedForms map[string]struct{}
+	// inventoriedStates maps the state seen on arrival (before scrolling) to
+	// the state inventoried from it.
+	inventoriedStates  map[string]string
+	quickRestoreMisses map[string]int
+	// settledAs maps a state to the page its URL gives now, once accepted.
+	settledAs              map[string]string
+	settledVariants        map[string]int
+	quickRestores          int
+	lastClickWait          string
 	seedURL                string
 	actionsTried           int
 	actionRetries          map[string]int
@@ -272,6 +282,11 @@ func (c *Crawler) GetCrawlGraph() *graph.CrawlGraph {
 func (c *Crawler) Crawl(URL string) error {
 	c.seedURL = URL
 	c.followedSeedLinks = make(map[string]struct{})
+	c.followedSeedForms = make(map[string]struct{})
+	c.quickRestoreMisses = make(map[string]int)
+	c.settledAs = make(map[string]string)
+	c.settledVariants = make(map[string]int)
+	c.inventoriedStates = make(map[string]string)
 	defer func() {
 		if c.diagnostics == nil {
 			return
@@ -407,6 +422,21 @@ func (c *Crawler) Crawl(URL string) error {
 					}
 				}
 			}
+			if !isInitialLoad && len(c.followedSeedForms) > 0 {
+				if formKey := formSubmissionKey(action); formKey != "" {
+					if _, followed := c.followedSeedForms[formKey]; followed {
+						c.recordActionEvent(
+							"attempt",
+							"deduplicated",
+							followedSeedFormReason,
+							action,
+							&actionOutcome{CoverageKey: coverageKey},
+							nil,
+						)
+						continue
+					}
+				}
+			}
 			if !isInitialLoad && len(c.linkDedupKeys) > 0 {
 				if navigationKey, _ := c.linkNavigationKey(action); navigationKey != "" {
 					if _, confirmed := c.linkDedupKeys[navigationKey]; confirmed {
@@ -452,8 +482,18 @@ func (c *Crawler) Crawl(URL string) error {
 			outcome := &actionOutcome{CoverageKey: coverageKey}
 			c.recordActionEvent("attempt", "started", "", action, outcome, nil)
 
+			stopWatchdog := func() bool { return false }
+			if !isInitialLoad && c.options.MaxActionRuntime > 0 {
+				stopWatchdog = c.startActionWatchdog(page)
+			}
 			crawlErr := c.crawlFn(ctx, action, crawlPage, page, outcome)
 			cancelAction()
+			if stopWatchdog() {
+				// The action was blocked past every timeout and its connection was
+				// cut. Whatever it returned, the attempt timed out: replay it on a
+				// clean page like any other runtime timeout.
+				crawlErr = fmt.Errorf("action blocked past its runtime limit: %w", context.DeadlineExceeded)
+			}
 			if crawlErr != nil {
 				err := crawlErr
 				var preflightErr *actionPreflightError
@@ -781,6 +821,7 @@ func (c *Crawler) crawlFn(
 		// the concrete target is no longer usable.
 		needsRestore = true
 	}
+	quickRestoresBefore := c.quickRestores
 	if needsRestore {
 		c.logger.Debug("Need to navigate back to origin",
 			slog.String("from", currentPageHash),
@@ -814,7 +855,7 @@ func (c *Crawler) crawlFn(
 	// from a same-document effect (dropdown, modal, router).
 	navigationKey, _ := c.linkNavigationKey(action)
 	documentMarked := false
-	if navigationKey != "" && action.Type == types.ActionTypeLeftClick {
+	if (navigationKey != "" && action.Type == types.ActionTypeLeftClick) || getFormAction(action) != nil {
 		documentMarked = markDocument(page, c.options.PageMaxTimeout)
 	}
 
@@ -824,7 +865,19 @@ func (c *Crawler) crawlFn(
 			return err
 		}
 	}
-	if err := c.executeCrawlStateAction(action, page); err != nil {
+	c.lastClickWait = ""
+	err = c.executeCrawlStateAction(action, page)
+	if err == nil && c.lastClickWait == "no-signal" && c.quickRestores > quickRestoresBefore &&
+		!(c.options.CaptureNewTabs && openedPopup(page, targetsBefore)) {
+		// Nothing moved after a click on a state restored without the full
+		// settle time: a late script may not have been listening yet. The click
+		// had no effect, so settle fully and play it once more.
+		if err = page.WaitPageLoadHeurisitics(); err == nil {
+			c.quickRestoreMisses[action.OriginID] = maxQuickRestoreMisses
+			err = c.executeCrawlStateAction(action, page)
+		}
+	}
+	if err != nil {
 		var preflightErr *actionPreflightError
 		if errors.As(err, &preflightErr) {
 			preflightErr.StateID = currentPageHash
@@ -893,7 +946,36 @@ func (c *Crawler) crawlFn(
 	}
 	applyNavigationStateIdentity(pageState, navigations)
 	repeatedState := action.Type != types.ActionTypeLoadURL && pageState.UniqueID == currentPageHash
-	if action.Type != types.ActionTypeLoadURL && !repeatedState && c.options.AutomaticScroll {
+	if documentMarked {
+		outcome.SameDocument = sameDocumentAfterClick(page, c.options.PageMaxTimeout)
+	}
+	isDelegated := func() bool {
+		return c.delegatedToSeed(action, navigationKey, outcome.SameDocument, pageState.URL) ||
+			c.formDelegatedToSeed(action, outcome.SameDocument, pageState.URL)
+	}
+	// Scrolling is only useful to a page explored here for the first time. A
+	// page left to its own seed is scrolled there, and a state that is
+	// identical to one already scrolled and inventoried in this crawl leads to
+	// the same inventory.
+	arrivalStateID := pageState.UniqueID
+	knownState := ""
+	if c.fastRestoreEnabled() && !repeatedState {
+		knownState = c.inventoriedStates[arrivalStateID]
+	}
+	if knownState != "" {
+		if known, knownErr := c.crawlGraph.GetPageState(knownState); knownErr == nil {
+			pageState.UniqueID = known.UniqueID
+			pageState.ActionSignature = known.ActionSignature
+			pageState.DOM = known.DOM
+			pageState.StrippedDOM = known.StrippedDOM
+			pageState.SimHash = known.SimHash
+			repeatedState = pageState.UniqueID == currentPageHash
+		} else {
+			knownState = ""
+		}
+	}
+	if action.Type != types.ActionTypeLoadURL && !repeatedState && knownState == "" &&
+		!isDelegated() && c.options.AutomaticScroll {
 		// The cheap no-scroll state above is enough to recognize no-op/repeated
 		// outcomes. New states still receive the full bounded scroll before their
 		// definitive DOM/action inventory, preserving lazy-load coverage.
@@ -922,7 +1004,7 @@ func (c *Crawler) crawlFn(
 	action.ResultID = pageState.UniqueID
 	outcome.AfterStateID = pageState.UniqueID
 	outcome.AfterURL = pageState.URL
-	if documentMarked {
+	if documentMarked && knownState == "" {
 		outcome.SameDocument = sameDocumentAfterClick(page, c.options.PageMaxTimeout)
 	}
 	outcome.DOMChanged = outcome.BeforeStateID != "" && outcome.BeforeStateID != outcome.AfterStateID
@@ -949,16 +1031,28 @@ func (c *Crawler) crawlFn(
 	}
 
 	if !repeatedState {
-		if c.delegatedToSeed(action, navigationKey, outcome.SameDocument, pageState.URL) {
+		if isDelegated() {
 			// The landing page is crawled as its own seed, with its own action
 			// budget. Exploring it here would repeat that crawl, and so would
 			// clicking this same link again from another state of this crawl.
 			c.recordDelegatedState(pageState, action)
-			if c.followedSeedLinks != nil {
+			if action.Type == types.ActionTypeFillForm {
+				if formKey := formSubmissionKey(action); formKey != "" && c.followedSeedForms != nil {
+					c.followedSeedForms[formKey] = struct{}{}
+				}
+			} else if c.followedSeedLinks != nil {
 				c.followedSeedLinks[navigationKey] = struct{}{}
 			}
-		} else if err := c.enqueueNavigations(pageState, navigations); err != nil {
-			return err
+		} else if knownState == "" {
+			truncated, err := c.enqueueNavigations(pageState, navigations)
+			if err != nil {
+				return err
+			}
+			// A truncated inventory continues at the next visit, so that state
+			// is not final.
+			if !truncated && c.inventoriedStates != nil {
+				c.inventoriedStates[arrivalStateID] = pageState.UniqueID
+			}
 		}
 	}
 
@@ -1099,7 +1193,9 @@ func (c *Crawler) linkFallbackAction(action *types.Action) *types.Action {
 	return fallback
 }
 
-func (c *Crawler) enqueueNavigations(pageState *types.PageState, navigations []*types.Action) error {
+// enqueueNavigations queues the actions of a state and reports whether the
+// per-state limit cut its inventory short.
+func (c *Crawler) enqueueNavigations(pageState *types.PageState, navigations []*types.Action) (bool, error) {
 	inventory := stateActionInventory{}
 	for _, nav := range navigations {
 		if nav != nil && nav.Type != types.ActionTypeLoadURL {
@@ -1154,6 +1250,16 @@ func (c *Crawler) enqueueNavigations(pageState *types.PageState, navigations []*
 				}
 				continue
 			}
+			if nav.Element.OffScreen {
+				// Same policy as a hidden control: it cannot be clicked here, and
+				// a later state that moves it into view queues it then.
+				inventory.Deferred++
+				if deferredSamples < journalSampleLimit {
+					c.recordActionEvent("discovered", "deferred", "element positioned outside the scrollable page", nav, nil, nil)
+					deferredSamples++
+				}
+				continue
+			}
 			if nav.Element.PointerEventsNone {
 				// Do not poison the click identity: a parent menu action may make
 				// it interactable in a later state. Anchors still receive a safe
@@ -1201,11 +1307,11 @@ func (c *Crawler) enqueueNavigations(pageState *types.PageState, navigations []*
 		c.logger.Debug("Got new navigation", slog.Any("navigation", nav))
 		c.recordActionEvent("discovered", "queued", "", nav, nil, nil)
 		if err := c.crawlQueue.Offer(nav); err != nil {
-			return err
+			return inventory.Truncated, err
 		}
 	}
 	c.recordStateInventory(pageState, inventory)
-	return nil
+	return inventory.Truncated, nil
 }
 
 var ErrElementNotVisible = errors.New("element not visible")
@@ -1217,6 +1323,7 @@ func (c *Crawler) executeCrawlStateAction(action *types.Action, page *browser.Br
 }
 
 type clickableActionTarget struct {
+	element *rod.Element
 	current *types.HTMLElement
 	point   *proto.Point
 }
@@ -1245,6 +1352,7 @@ func resolveClickableActionTarget(
 		workingPage = &bounded
 	}
 
+	workingPage.EnsureForeground()
 	element, current, err := resolveActionElement(workingPage, action.Element, timeout)
 	if err != nil {
 		return nil, err
@@ -1291,7 +1399,7 @@ func resolveClickableActionTarget(
 	if !enabled.Value.Bool() {
 		return nil, ErrElementNotVisible
 	}
-	return &clickableActionTarget{current: current, point: interactable}, nil
+	return &clickableActionTarget{element: element, current: current, point: interactable}, nil
 }
 
 func (c *Crawler) clickPreflightError(action *types.Action, started time.Time, cause error) error {
@@ -1313,8 +1421,18 @@ func (c *Crawler) dispatchCrawlAction(action *types.Action, page *browser.Browse
 		if err := pTimeout.Navigate(action.Input); err != nil {
 			return err
 		}
+		if c.quicklyRestored(page, action.ResultID) {
+			// Replayed on the way back to a known state (ResultID is set by the
+			// first execution): the page is already exactly that state.
+			return nil
+		}
 		if err = page.WaitPageLoadHeurisitics(); err != nil {
 			return err
+		}
+		if action.ResultID != "" && c.fastRestoreEnabled() {
+			if _, settled, hashErr := getPageHash(page, c.options.PageMaxTimeout); hashErr == nil {
+				c.rememberSettled(action.ResultID, settled)
+			}
 		}
 	case types.ActionTypeFillForm:
 		if err := c.processForm(page, action.Form); err != nil {
@@ -1371,11 +1489,13 @@ func (c *Crawler) dispatchCrawlAction(action *types.Action, page *browser.Browse
 		if c.options.ActionSignalTimeout > 0 {
 			activityBaseline, activityErr = page.CaptureActionActivity()
 		}
-		boundedPage := page.Timeout(c.options.PageMaxTimeout)
-		if err := boundedPage.Mouse.MoveTo(*target.point); err != nil {
-			return err
+		boundedPage := *page
+		boundedPage.Page = page.Timeout(c.options.PageMaxTimeout)
+		moved, err := boundedPage.ClickElementAt(target.element, *target.point)
+		if moved {
+			c.recordActionEvent("preflight", "reaimed", "target moved before the click", action, nil, err)
 		}
-		if err := boundedPage.Mouse.Click(proto.InputMouseButtonLeft, 1); err != nil {
+		if err != nil {
 			return err
 		}
 		if c.options.ActionSignalTimeout > 0 && activityErr == nil {
@@ -1386,6 +1506,7 @@ func (c *Crawler) dispatchCrawlAction(action *types.Action, page *browser.Browse
 				c.options.ActionQuietPeriod,
 				progressTimeout,
 			)
+			c.lastClickWait = waitResult.Reason
 			c.recordActionEvent(
 				"post-action-wait", waitResult.Reason,
 				fmt.Sprintf("signal=%t duration=%s", waitResult.SignalObserved, waitResult.Elapsed.Round(time.Millisecond)),
